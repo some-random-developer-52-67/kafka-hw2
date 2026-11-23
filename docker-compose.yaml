@@ -47,6 +47,30 @@ services:
     volumes:
       - kafka-3-data:/var/lib/kafka/data
 
+  topic-init:
+    <<: *kafka
+    depends_on:
+      - kafka-1
+      - kafka-2
+      - kafka-3
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        create_topic() {
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+            --create --if-not-exists --partitions 3 --replication-factor 3 "$$@"
+        }
+
+        # Containers can start before all three brokers register for replication.
+        for attempt in {1..10}; do
+          if create_topic --topic events --config min.insync.replicas=2 &&
+             create_topic --topic events.dlt; then
+            exit 0
+          fi
+          sleep 2
+        done
+        exit 1
+
 volumes:
   kafka-1-data:
   kafka-2-data:
