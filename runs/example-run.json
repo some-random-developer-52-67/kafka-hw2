@@ -1,0 +1,11 @@
+{
+  "run_id": "example-run",
+  "users": [
+    {"user_id": 1, "event_count": 51},
+    {"user_id": 2, "event_count": 51},
+    {"user_id": 3, "event_count": 51},
+    {"user_id": 4, "event_count": 51},
+    {"user_id": 5, "event_count": 51},
+    {"user_id": 6, "event_count": 51}
+  ]
+}
