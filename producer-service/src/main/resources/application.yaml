@@ -1,3 +1,24 @@
 spring:
   application:
     name: producer-service
+  main:
+    web-application-type: none
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:19092}
+    producer:
+      client-id: producer-${producer.number}
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      properties:
+        "[enable.idempotence]": true
+        "[spring.json.add.type.headers]": false
+        "[max.block.ms]": 5000
+        "[delivery.timeout.ms]": 30000
+        "[request.timeout.ms]": 10000
+
+producer:
+  number: ${PRODUCER_NUMBER:1}
+  key-mode: ${KEY_MODE:user_id}
+  events-per-second: ${EVENTS_PER_SECOND:20}
+  run-file: ${RUN_FILE:runs/example-run.json}

@@ -13,6 +13,28 @@ x-kafka-environment: &kafka-environment
 x-kafka: &kafka
   image: apache/kafka:4.4.0
 
+x-producer-environment: &producer-environment
+  KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+  RUN_FILE: /app/run.json
+  KEY_MODE: ${KEY_MODE:-user_id}
+  EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-20}
+
+x-producer: &producer
+  build:
+    context: ./producer-service/target
+    dockerfile: ../Dockerfile
+  depends_on:
+    topic-init:
+      condition: service_completed_successfully
+  volumes:
+    - type: bind
+      source: ${RUN_FILE:-./runs/example-run.json}
+      target: /app/run.json
+      read_only: true
+      bind:
+        create_host_path: false
+  stop_grace_period: 45s
+
 services:
   kafka-1:
     <<: *kafka
@@ -70,6 +92,24 @@ services:
           sleep 2
         done
         exit 1
+
+  producer-1:
+    <<: *producer
+    environment:
+      <<: *producer-environment
+      PRODUCER_NUMBER: "1"
+
+  producer-2:
+    <<: *producer
+    environment:
+      <<: *producer-environment
+      PRODUCER_NUMBER: "2"
+
+  producer-3:
+    <<: *producer
+    environment:
+      <<: *producer-environment
+      PRODUCER_NUMBER: "3"
 
 volumes:
   kafka-1-data:
