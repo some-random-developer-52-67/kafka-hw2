@@ -1,3 +1,26 @@
 spring:
   application:
     name: consumer-service
+  main:
+    web-application-type: none
+    keep-alive: true
+  datasource:
+    url: ${SINK_JDBC_URL:jdbc:postgresql://localhost:5432/events}
+    username: ${POSTGRES_USER:events}
+    password: ${POSTGRES_PASSWORD:events}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:19092}
+    consumer:
+      group-id: events-processor
+      client-id: consumer-${consumer.number}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      ack-mode: record
+
+consumer:
+  number: ${CONSUMER_NUMBER:1}
+  processing-delay-ms: ${PROCESSING_DELAY_MS:10}
+  topic: ${EVENTS_TOPIC:events}

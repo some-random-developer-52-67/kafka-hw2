@@ -111,7 +111,40 @@ services:
       <<: *producer-environment
       PRODUCER_NUMBER: "3"
 
+  postgres:
+    image: postgres:18.6
+    environment:
+      POSTGRES_DB: events
+      POSTGRES_USER: events
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-sink.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U events -d events"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  consumer-1:
+    build:
+      context: ./consumer-service/target
+      dockerfile: ../Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      SINK_JDBC_URL: jdbc:postgresql://postgres:5432/events
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
+      CONSUMER_NUMBER: "1"
+      PROCESSING_DELAY_MS: ${PROCESSING_DELAY_MS:-10}
+      EVENTS_TOPIC: ${EVENTS_TOPIC:-events}
+
 volumes:
   kafka-1-data:
   kafka-2-data:
   kafka-3-data:
+  postgres-data:
