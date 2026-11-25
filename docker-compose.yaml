@@ -35,6 +35,23 @@ x-producer: &producer
         create_host_path: false
   stop_grace_period: 45s
 
+x-consumer-environment: &consumer-environment
+  KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+  SINK_JDBC_URL: jdbc:postgresql://postgres:5432/events
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
+  PROCESSING_DELAY_MS: ${PROCESSING_DELAY_MS:-10}
+  EVENTS_TOPIC: ${EVENTS_TOPIC:-events}
+
+x-consumer: &consumer
+  build:
+    context: ./consumer-service/target
+    dockerfile: ../Dockerfile
+  depends_on:
+    postgres:
+      condition: service_healthy
+    topic-init:
+      condition: service_completed_successfully
+
 services:
   kafka-1:
     <<: *kafka
@@ -127,21 +144,22 @@ services:
       retries: 20
 
   consumer-1:
-    build:
-      context: ./consumer-service/target
-      dockerfile: ../Dockerfile
-    depends_on:
-      postgres:
-        condition: service_healthy
-      topic-init:
-        condition: service_completed_successfully
+    <<: *consumer
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
-      SINK_JDBC_URL: jdbc:postgresql://postgres:5432/events
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-events}
+      <<: *consumer-environment
       CONSUMER_NUMBER: "1"
-      PROCESSING_DELAY_MS: ${PROCESSING_DELAY_MS:-10}
-      EVENTS_TOPIC: ${EVENTS_TOPIC:-events}
+
+  consumer-2:
+    <<: *consumer
+    environment:
+      <<: *consumer-environment
+      CONSUMER_NUMBER: "2"
+
+  consumer-3:
+    <<: *consumer
+    environment:
+      <<: *consumer-environment
+      CONSUMER_NUMBER: "3"
 
 volumes:
   kafka-1-data:
