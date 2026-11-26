@@ -3,7 +3,6 @@ package ru.itmo.highload.common;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.time.Instant;
-import java.util.Map;
 import java.util.UUID;
 
 public record Event(
@@ -13,7 +12,7 @@ public record Event(
         Type type,
         long seq,
         @JsonProperty("produced_at") @JsonFormat(shape = JsonFormat.Shape.STRING) Instant producedAt,
-        Map<String, Object> payload
+        Object payload
 ) {
 
     public enum Type {

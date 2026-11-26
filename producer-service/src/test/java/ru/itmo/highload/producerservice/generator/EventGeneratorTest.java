@@ -3,6 +3,7 @@ package ru.itmo.highload.producerservice.generator;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import ru.itmo.highload.common.Event;
@@ -32,8 +33,8 @@ class EventGeneratorTest {
                     assertThat(event.seq()).isEqualTo(seq);
                     assertThat(event.runId()).isEqualTo(run.runId());
                     assertThat(eventIds.add(event.eventId())).isTrue();
-                    assertThat(event.payload()).containsEntry("isPoison", seq == 50);
-                    if (Boolean.TRUE.equals(event.payload().get("isPoison"))) {
+                    assertThat(event.payload()).isEqualTo(Map.of("isPoison", seq == 50));
+                    if (Map.of("isPoison", true).equals(event.payload())) {
                         poisonCount++;
                     }
                     generator.acknowledge(event.eventId());
@@ -43,6 +44,19 @@ class EventGeneratorTest {
         }
         assertThat(eventIds).hasSize(306);
         assertThat(poisonCount).isEqualTo(6);
+    }
+
+    @Test
+    void shortUserSequencesNeverReachTheFirstPoisonEvent() {
+        for (int user = 1; user <= 1000; user++) {
+            var generator = new EventGenerator("short-series", new RunExpectations.User(user, 49));
+            for (int seq = 1; seq <= 49; seq++) {
+                Event event = generator.next().orElseThrow();
+                assertThat(event.payload()).isEqualTo(Map.of("isPoison", false));
+                generator.acknowledge(event.eventId());
+            }
+            assertThat(generator.next()).isEmpty();
+        }
     }
 
     @Test
