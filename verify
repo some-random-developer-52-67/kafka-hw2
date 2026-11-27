@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Verify one completed producer run against Kafka and PostgreSQL."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def compose(*args, stdin=None, timeout=45):
+    result = subprocess.run(["docker", "compose", *args], input=stdin, text=True,
+                            capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"docker compose: {result.returncode}")
+    return result.stdout
+
+
+def kafka(command, *args, timeout=45):
+    return compose("exec", "-T", "kafka-1", f"/opt/kafka/bin/kafka-{command}.sh",
+                   "--bootstrap-server", "kafka-1:9092", *args, timeout=timeout)
+
+
+def partitions_of(topic):
+    description = kafka("topics", "--describe", "--topic", re.escape(topic))
+    match = re.search(r"\bPartitionCount:\s*(\d+)", description)
+    if not match or int(match[1]) == 0:
+        raise ValueError(f"Нет данных о партициях {topic}")
+    return set(range(int(match[1])))
+
+
+def offsets(topic, when, partitions):
+    output = kafka("get-offsets", "--topic", re.escape(topic), "--time", when)
+    positions = {}
+    for line in output.splitlines():
+        name, partition, offset = line.rsplit(":", 2)
+        if name == topic:
+            positions[int(partition)] = int(offset)
+    if positions.keys() != partitions:
+        raise ValueError(f"Неполные оффсеты {topic}: {positions}")
+    return positions
+
+
+def wait_for_group(topic, target, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        positions = {}
+        output = kafka("consumer-groups", "--describe", "--group", "events-processor",
+                       timeout=max(1, min(45, deadline - time.monotonic())))
+        for line in output.splitlines():
+            fields = line.split()
+            if fields[:2] == ["events-processor", topic] and fields[3].isdigit():
+                positions[int(fields[2])] = int(fields[3])
+        if all(end == 0 or positions.get(p, -1) >= end for p, end in target.items()):
+            print(f"Позиции группы: {positions}")
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"обработка не завершена. Позиции группы: {positions}, граница: {target}")
+        time.sleep(min(1, remaining))
+
+
+def read_sink(run_id):
+    # One read-only snapshot for the rows and the counters updated in their transactions.
+    sql = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT user_id, seq FROM sink_events WHERE run_id = :'run_id' ORDER BY user_id, write_order;
+SELECT 'duplicates', user_id, duplicate_count FROM sink_user_state WHERE run_id = :'run_id';
+COMMIT;
+"""
+    output = compose("exec", "-T", "postgres", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                     "-v", f"run_id={run_id}", "-U", "events", "-d", "events", stdin=sql)
+    rows, duplicates = defaultdict(list), {}
+    for line in output.splitlines():
+        fields = line.split("|")
+        if fields[0] == "duplicates":
+            duplicates[int(fields[1])] = int(fields[2])
+        else:
+            user, seq = map(int, fields)
+            rows[user].append(seq)
+    return rows, duplicates
+
+
+def read_dlt(run_id):
+    topic = "events.dlt"
+    partitions = partitions_of(topic)
+    start = offsets(topic, "earliest", partitions)
+    end = offsets(topic, "latest", partitions)
+    sequences = defaultdict(set)
+    for partition, stop in sorted(end.items()):
+        first = start[partition]
+        if first == stop:
+            continue
+        # The project's DLT is an append-only log of non-transactional JSON records.
+        output = kafka("console-consumer", "--topic", topic, "--partition", str(partition),
+                       "--offset", str(first), "--max-messages", str(stop - first),
+                       "--timeout-ms", "10000", "--formatter-property", "print.offset=true",
+                       timeout=120)
+        decoder = json.JSONDecoder()
+        pos = 0
+        for expected in range(first, stop):
+            prefix = f"Offset:{expected}\t"
+            if not output.startswith(prefix, pos):
+                raise ValueError(f"Неполное чтение {topic}-{partition} на оффсете {expected}")
+            pos += len(prefix)
+            while pos < len(output) and output[pos].isspace():
+                pos += 1
+            event, pos = decoder.raw_decode(output, pos)
+            while pos < len(output) and output[pos].isspace():
+                pos += 1
+            if not isinstance(event, dict):
+                raise ValueError(f"Некорректное событие {topic}-{partition} на оффсете {expected}")
+            if event.get("run_id") == run_id:
+                user, seq = event["user_id"], event["seq"]
+                if type(user) is not int or type(seq) is not int:
+                    raise ValueError(f"Некорректные user_id или seq в {topic}-{partition} на оффсете {expected}")
+                sequences[user].add(seq)
+    return sequences
+
+
+def expectations(path):
+    data = json.loads(path.read_text())
+    run_id, users = data["run_id"], data["users"]
+    if not isinstance(run_id, str) or not run_id.strip() or not isinstance(users, list):
+        raise ValueError("Ожидаются непустой run_id и массив users")
+    counts = {}
+    for entry in users:
+        user, count = entry["user_id"], entry["event_count"]
+        if type(user) is not int or type(count) is not int or count < 0 or user in counts:
+            raise ValueError(f"Некорректный пользователь или event_count: {entry}")
+        counts[user] = count
+    return run_id, counts
+
+
+def missing_ranges(observed, count):
+    first = 1
+    gaps = []
+    for seq in sorted(s for s in observed if 1 <= s <= count) + [count + 1]:
+        if seq > first:
+            gaps.append((first, seq - 1))
+        first = seq + 1
+    return gaps
+
+
+def report(counts, rows, dlt, duplicates):
+    totals = dict(sink=0, dlt=0, missing=0, misrouted=0, unexpected=0, duplicates=0, out_of_order=0)
+    for user in sorted(set(counts) | set(rows) | set(dlt) | set(duplicates)):
+        ordered = rows.get(user, [])
+        frequencies = Counter(ordered)
+        stored, dead = set(frequencies), dlt.get(user, set())
+        observed = stored | dead
+        count = counts.get(user, 0)
+        gaps = missing_ranges(observed, count)
+        wrong = {s for s in stored if s % 50 == 0} | {s for s in dead if s % 50 != 0}
+        extra = {s for s in observed if not 1 <= s <= count}
+        repeated = {seq: n - 1 for seq, n in frequencies.items() if n > 1}
+        high = None
+        late = 0
+        for seq in ordered:
+            if high is None or seq > high:
+                high = seq
+            elif seq < high:
+                late += 1
+        metrics = dict(sink=len(ordered), dlt=len(dead), missing=sum(b - a + 1 for a, b in gaps),
+                       misrouted=len(wrong), unexpected=len(extra) + sum(repeated.values()), duplicates=duplicates.get(user, 0),
+                       out_of_order=late)
+        print(f"user_id={user} expected={count}", *(f"{k}={v}" for k, v in metrics.items()))
+        if gaps:
+            print("  пропущенные seq:", ", ".join(str(a) if a == b else f"{a}..{b}" for a, b in gaps))
+        if wrong:
+            print("  неверный маршрут seq:", sorted(wrong))
+        if extra:
+            print("  вне файла ожиданий seq:", sorted(extra))
+        if repeated:
+            print("  повторные seq в sink:", sorted(repeated))
+        for k, v in metrics.items():
+            totals[k] += v
+    print("Итого:", *(f"{k}={v}" for k, v in totals.items()))
+    return int(any(totals[k] for k in ("missing", "misrouted", "unexpected", "out_of_order")))
+
+
+def check_producers(run_id):
+    services = ["producer-1", "producer-2", "producer-3"]
+    if compose("ps", "--status", "running", "-q", *services).strip():
+        raise RuntimeError("обработка не завершена: продюсеры ещё работают")
+    logs = compose("logs", "--no-color", "--no-log-prefix", *services)
+    for number in range(1, 4):
+        if f"Run complete run={run_id} producer={number} acknowledged=" not in logs:
+            raise RuntimeError(f"обработка не завершена: нет Run complete от producer-{number} для {run_id}")
+
+
+def main():
+    login = os.environ.get("GITHUB_LOGIN") or "some-random-developer-52-67"
+    print(login, datetime.now().astimezone().isoformat(timespec="seconds"), flush=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_file", type=Path)
+    parser.add_argument("--topic", default="events", help="исходный топик (по умолчанию events)")
+    parser.add_argument("--timeout", type=int, default=120, help="секунд на ожидание группы")
+    parser.add_argument("--input-complete", action="store_true",
+                        help="отправитель уже подтвердил завершение этого прогона отдельно")
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout должен быть положительным")
+    run_id, counts = expectations(args.run_file)
+    if not args.input_complete:
+        check_producers(run_id)
+    target = offsets(args.topic, "latest", partitions_of(args.topic))
+    print(f"run_id={run_id} topic={args.topic} граница={target}", flush=True)
+    try:
+        wait_for_group(args.topic, target, args.timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("обработка не завершена: истекло время получения позиций группы") from exc
+    rows, duplicates = read_sink(run_id)
+    return report(counts, rows, read_dlt(run_id), duplicates)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(error, file=sys.stderr)
+        sys.exit(2)

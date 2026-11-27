@@ -4,7 +4,7 @@
 
 ## Запуск
 
-Нужны JDK 25, Maven, Docker Compose, `jq` и `uuidgen`. Из корня проекта:
+Нужны JDK 25, Maven, Docker Compose, Python 3, `jq` и `uuidgen`. Из корня проекта:
 
 ```sh
 mvn -B -ntp clean package
@@ -14,7 +14,10 @@ jq --arg id "$run_id" '.run_id = $id' runs/example-run.json > "$RUN_FILE"
 export KEY_MODE=user_id EVENTS_PER_SECOND=20 PROCESSING_DELAY_MS=10
 docker compose up -d --build
 docker compose ps -a -q producer-1 producer-2 producer-3 | xargs docker wait
+./verify "$RUN_FILE"
 ```
+
+В контрольном прогоне у шести пользователей по 51 событию. Ожидаемый итог — 300 строк в PostgreSQL, 6 в `events.dlt`, код 0. Для следующего запуска создайте файл с новым `run_id`. Нагрузку задаёт `users[].event_count` в этом файле, а ключ и темп продюсера — `KEY_MODE` и `EVENTS_PER_SECOND` перед `docker compose up`.
 
 ## Модель события и обработка
 
