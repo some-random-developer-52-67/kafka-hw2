@@ -16,6 +16,7 @@ x-kafka: &kafka
 x-producer-environment: &producer-environment
   KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
   RUN_FILE: /app/run.json
+  SPRING_APPLICATION_JSON: ${PRODUCER_LOGGING_JSON:-}
   KEY_MODE: ${KEY_MODE:-user_id}
   EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-20}
 

@@ -29,6 +29,42 @@ docker compose ps -a -q producer-1 producer-2 producer-3 | xargs docker wait
 
 ![verify после SIGKILL](docs/screenshots/consumer-crash-verify.png)
 
+## 2. Остановка двух брокеров
+
+**Гипотеза.** Если первый брокер был лидером партиции, его заменит другой. Двух реплик хватит для записи. После второй остановки ACK в events прекратятся, но консьюмеры ещё допишут в БД то, что успели получить.
+
+По 3601 событию на пользователя, 110 событий/с на продюсер. После остановки `kafka-1` лидером `events-0` стал `kafka-2`. В ISR оставались две реплики — достаточно для `acks=all` при `min.insync.replicas=2`.
+
+После остановки `kafka-2` продюсеры повторяли отправку. За **18,6 с** они получили **0 ACK в `events`**, а консьюмеры дописали в PostgreSQL **812 строк** из уже полученных событий. После возврата брокеров lag упал до нуля. По `verify` все события учтены: 21 174 в PostgreSQL и 432 в DLT.
+
+![Лидеры, ISR, ACK и число строк на каждой стадии](docs/screenshots/broker-failure-stages.png)
+
+![verify после восстановления брокеров](docs/screenshots/broker-failure-verify.png)
+
+<details>
+<summary>Как посчитать ACK за интервал второго отказа</summary>
+
+Перед запуском нагрузки включите TRACE для трёх продюсеров:
+
+```sh
+export PRODUCER_LOGGING_JSON='{"logging":{"level":{"org.springframework.kafka.core.KafkaTemplate":"TRACE"}}}'
+```
+
+Под нагрузкой остановите первый брокер командой `docker compose stop -t 10 kafka-1`. После смены лидера выполните:
+
+```sh
+now() { python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())'; }
+docker compose stop -t 8 kafka-2
+since=$(now)
+sleep 15
+until_time=$(now)
+docker compose start kafka-1 kafka-2
+docker compose logs --since "$since" --until "$until_time" producer-1 producer-2 producer-3 |
+  awk -v id="runId=$run_id," 'index($0,id) && index($0,"Sent ok: ProducerRecord(topic=events,") {n++} END {print n+0}'
+```
+
+</details>
+
 ## Модель события и обработка
 
 У события есть UUID `event_id`, идентификатор прогона `run_id`, пользователь `user_id`, номер `seq` с 1, время `produced_at` и произвольный JSON `payload`. Поле `type` принимает `page_view`, `add_to_cart` или `purchase`. За каждого пользователя отвечает один продюсер. Генератор помечает каждый 50-й `seq` этого пользователя как poison. В серии короче 50 событий poison нет.
